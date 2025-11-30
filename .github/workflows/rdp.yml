@@ -1,0 +1,212 @@
+name: RDP-USA
+
+on:
+  workflow_dispatch:
+
+jobs:
+  secure-rdp:
+    runs-on: windows-latest
+    timeout-minutes: 3600
+
+    steps:
+      # ================================
+      #       CORE RDP ENABLE
+      # ================================
+      - name: Enable RDP
+        shell: powershell
+        run: |
+          Set-ItemProperty -Path "HKLM:\System\CurrentControlSet\Control\Terminal Server" -Name "fDenyTSConnections" -Value 0 -Force
+          Set-ItemProperty -Path "HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp" -Name "UserAuthentication" -Value 0 -Force
+          Set-ItemProperty -Path "HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp" -Name "SecurityLayer" -Value 0 -Force
+
+          netsh advfirewall firewall delete rule name="RDP-Tailscale"
+          netsh advfirewall firewall add rule name="RDP-Tailscale" dir=in action=allow protocol=TCP localport=3389
+
+          Restart-Service TermService -Force
+
+
+      # ================================
+      #       CREATE RDP USER
+      # ================================
+      - name: Create RDP User
+        shell: powershell
+        run: |
+          Add-Type -AssemblyName System.Security
+
+          $chars = @{
+            U=[char[]](65..90); L=[char[]](97..122)
+            N=[char[]](48..57)
+            S=([char[]](33..47)+[char[]](58..64)+[char[]](91..96)+[char[]](123..126))
+          }
+
+          $passRaw = @()
+          $passRaw += $chars.U | Get-Random -Count 4
+          $passRaw += $chars.L | Get-Random -Count 4
+          $passRaw += $chars.N | Get-Random -Count 4
+          $passRaw += $chars.S | Get-Random -Count 4
+          $password = -join ($passRaw | Sort-Object {Get-Random})
+
+          $secure = ConvertTo-SecureString $password -AsPlainText -Force
+          New-LocalUser "RDP" -Password $secure -AccountNeverExpires
+          Add-LocalGroupMember Administrators RDP
+          Add-LocalGroupMember "Remote Desktop Users" RDP
+
+          echo "RDP_PASSWORD=$password" | Out-File -Append $env:GITHUB_ENV
+
+
+
+      # ================================
+      #       USA FINGERPRINT FIX PACK
+      # ================================
+      - name: Set USA Timezone / Region / Language
+        shell: powershell
+        run: |
+          Set-TimeZone "Pacific Standard Time"
+          Set-WinSystemLocale en-US
+          Set-WinUserLanguageList en-US -Force
+          Set-Culture en-US
+          Set-WinHomeLocation -GeoId 244
+
+
+      # Install Chrome
+      - name: Install Chrome (Latest)
+        shell: powershell
+        run: |
+          Invoke-WebRequest "https://dl.google.com/chrome/install/latest/chrome_installer.exe" -OutFile "$env:TEMP\chrome.exe"
+          Start-Process "$env:TEMP\chrome.exe" "/silent /install" -Wait
+
+      # WebView2
+      - name: Install WebView2
+        shell: powershell
+        run: |
+          Invoke-WebRequest "https://go.microsoft.com/fwlink/p/?LinkId=2124703" -OutFile "$env:TEMP\webview.exe"
+          Start-Process "$env:TEMP\webview.exe" "/silent /install" -Wait
+
+      # Visual C++
+      - name: Install Visual C++
+        shell: powershell
+        run: |
+          Invoke-WebRequest "https://aka.ms/vs/17/release/vc_redist.x64.exe" -OutFile "$env:TEMP\vcredist.exe"
+          Start-Process "$env:TEMP\vcredist.exe" "/quiet /install /norestart" -Wait
+
+      # Media Pack
+      - name: Install Media Feature Pack
+        shell: powershell
+        run: dism /online /add-capability /capabilityname:Media.MediaFeaturePack~~~~0.0.1.0
+
+      # Fonts
+      - name: Install US Fonts
+        shell: powershell
+        run: |
+          Invoke-WebRequest "https://github.com/google/fonts/archive/refs/heads/main.zip" -OutFile "$env:TEMP\fonts.zip"
+          Expand-Archive "$env:TEMP\fonts.zip" "$env:TEMP\gfonts"
+          Copy-Item "$env:TEMP\gfonts\fonts-main\apache\roboto\*.ttf" "C:\Windows\Fonts" -Force
+
+
+      # ================================
+      # GPU + WEBGL FIX
+      # ================================
+      - name: Enable GPU Emulation
+        shell: powershell
+        run: |
+          reg add "HKLM\SOFTWARE\Policies\Google\Chrome" /v HardwareAccelerationModeEnabled /t REG_DWORD /d 1 /f
+          reg add "HKLM\SOFTWARE\Policies\Google\Chrome" /v DefaultWebGLEnabled /t REG_DWORD /d 1 /f
+
+
+      # ================================
+      # AUDIO FIX (Instagram checks audio)
+      # ================================
+      - name: Enable Audio Device
+        shell: powershell
+        run: |
+          reg add "HKLM\SYSTEM\CurrentControlSet\Services\AudioSrv" /v Start /t REG_DWORD /d 2 /f
+          Start-Service Audiosrv
+
+
+      # ================================
+      # FULL DESKTOP EXPERIENCE
+      # ================================
+      - name: Enable Desktop Experience
+        shell: powershell
+        run: |
+          reg add "HKLM\Software\Microsoft\Windows NT\CurrentVersion\Server" /v InstallationType /t REG_SZ /d "Client" /f
+          reg add "HKLM\SYSTEM\CurrentControlSet\Control\ProductOptions" /v ProductType /t REG_SZ /d "WinNT" /f
+
+
+      # ================================
+      #  FAKE 1080p DISPLAY
+      # ================================
+      - name: Fake 1080p Display
+        shell: powershell
+        run: |
+          reg add "HKLM\SYSTEM\CurrentControlSet\Control\GraphicsDrivers\Configuration" /v PrimSurfSize.cx /t REG_DWORD /d 1920 /f
+          reg add "HKLM\SYSTEM\CurrentControlSet\Control\GraphicsDrivers\Configuration" /v PrimSurfSize.cy /t REG_DWORD /d 1080 /f
+
+
+      # ================================
+      # PERSISTENT CHROME PROFILE
+      # ================================
+      - name: Create Persistent Chrome Profile
+        shell: powershell
+        run: |
+          mkdir "C:\ChromeProfile" -Force | Out-Null
+          reg add "HKLM\SOFTWARE\Policies\Google\Chrome" /v "UserDataDir" /t REG_SZ /d "C:\ChromeProfile" /f
+
+
+      # ================================
+      # AUTO-LAUNCH CHROME ON LOGIN
+      # ================================
+      - name: Auto Launch Chrome
+        shell: powershell
+        run: |
+          $path = "C:\Users\RDP\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Startup\chrome.cmd"
+          "start chrome.exe" | Out-File $path -Encoding ASCII
+
+
+      # ================================
+      # INSTALL TAILSCALE
+      # ================================
+      - name: Install Tailscale
+        shell: powershell
+        run: |
+          $u="https://pkgs.tailscale.com/stable/tailscale-setup-1.82.0-amd64.msi"
+          $p="$env:TEMP\ts.msi"
+          Invoke-WebRequest $u -OutFile $p
+          Start-Process msiexec.exe "/i `"$p`" /quiet /norestart" -Wait
+
+
+      # ================================
+      # CONNECT TAILSCALE
+      # ================================
+      - name: Connect Tailscale
+        shell: powershell
+        run: |
+          & "$env:ProgramFiles\Tailscale\tailscale.exe" up --authkey=${{ secrets.TAILSCALE_AUTH_KEY }} --hostname=USA-RDP-$env:GITHUB_RUN_ID
+          $ts = & "$env:ProgramFiles\Tailscale\tailscale.exe" ip -4
+          echo "TAILSCALE_IP=$ts" | Out-File -Append $env:GITHUB_ENV
+
+
+      # ================================
+      # SHOW INFO
+      # ================================
+      - name: Show RDP Info
+        shell: powershell
+        run: |
+          Write-Host "============================================="
+          Write-Host "  USA RDP READY"
+          Write-Host "  Connect To: $env:TAILSCALE_IP"
+          Write-Host "  Username: RDP"
+          Write-Host "  Password: $env:RDP_PASSWORD"
+          Write-Host "============================================="
+
+
+      # ================================
+      # KEEP ALIVE
+      # ================================
+      - name: Keep Alive
+        shell: powershell
+        run: |
+          while ($true) {
+            Write-Host "[$(Get-Date)] RDP Active"
+            Start-Sleep 300
+          }
